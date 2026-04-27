@@ -1,0 +1,247 @@
+---
+title: "Shootings By Women in New York City - 2006-2026"
+output: pdf_document
+---
+
+```{r include=FALSE}
+library(spatstat.geom)
+library(ggplot2)
+library(ggpubr)
+library(png)
+library(proxy)
+library(dplyr)
+library(knitr)
+library(tidyverse)
+library(ggtext)
+```
+
+\section{Introduction:}
+
+The New York City Police Department (NYPD) publishes annual reports on crime data. They make available datasets containing a variety of quantitative and qualitative information about individual crimes. This paper examines the NYPD Historic Shooting Incident Dataset, available at <https://data.cityofnewyork.us/api/views/833y-fsy8/rows.csv>. This dataset contains 21 variables for 29,744 seperate shooting incidents, including both quantifiable time, date, and geolocation data, and categorical, mostly demographic descriptors about the victim, perpetrator, and type of location of the crime. Explanations of each column can be found in an xml file published at <https://data.cityofnewyork.us/api/views/833y-fsy8/columns.xml>. I wanted to examine data on shootings perpetrated by women.
+
+\section{Cleaning:}
+
+I started by doing some basic pruning to make the relevant data easier to visualize. Of the data available I only needed the location description, geolocation, and perpetrator sex data for my analysis; I kept data about victim sex to potentially use at a future date.
+
+I removed redundant labels for Latitude and Longitude, as well as the internal flags INCIDENT_KEY, PRECINCT, and JURISDICTION_CODE that relate to the way the Department responded to and documented each incident, but are less relevant to the underlying crime and its demographics.
+
+The original data contains two systems for recording geolocation: Latitude and Longitude, and the New York State Plane Coordinate System, the official coordinate system of record used by the State of New York for surveying. Even though treating Latitude and Longitude as a Cartesian coordinate system unavoidably introduces distortion from the projection of a spherical onto a flat manifold, the area of interest is small enough that the mismatch is barely visible. While the NYS PCS corrects for this, I ultimately decided to use Latitude and Longitude as there were several thousand incidents in which Latitude/Longitude were recorded but NYS PCS was not.
+
+\tiny
+
+```{r echo=FALSE}
+df <- read.csv("https://data.cityofnewyork.us/api/views/833y-fsy8/rows.csv")
+df$INCIDENT_KEY<-NULL
+df$Lon_Lat<-NULL
+df$JURISDICTION_CODE<-NULL
+df$PRECINCT<-NULL
+#df$Latitude<-NULL
+#df$Longitude<-NULL
+df$X_COORD_CD<-NULL
+df$Y_COORD_CD<-NULL
+df$STATISTICAL_MURDER_FLAG<-NULL
+df$PERP_RACE<-NULL
+df$VIC_RACE<-NULL
+df$VIC_AGE_GROUP<-NULL
+df$OCCUR_DATE<-NULL
+df$OCCUR_TIME<-NULL
+#df$X_COORD_CD<-round(as.numeric(df$X_COORD_CD,4))
+#df$Y_COORD_CD<-round(as.numeric(df$Y_COORD_CD,4))
+
+kable(head(df))
+```
+
+\normalsize
+
+Unfortunately, motive was not one of the categories reported, probably because it is so subjective and legally something to be established by the courts in the context of proving guilt or innocence of a crime. That a shooting took place at such and such time, at a given location, even by a particular person are objective facts; even if a court establishes that a crime took place, motives may be difficult to categorize. Given the focus of this paper, it would have been helpful if one of the categories had been whether or not each shooting was domestic violence-related, and the NYPD probably collects this data, but it was not. Later, I will examine LOCATION_DESC, a very general qualitative description of the type of building or place where each shooting occured, as a proxy for this.
+
+To clean the data, I first added a column with the original incident indices to make it easier to match incidents together after subsetting. I then filtered out incidents for which either geolocation or sex of shooter was unavailable, the later by only retaining incidents with perpetrator sex labeled "M" (male) or "F" (female). Finally, I created a subset of the resulting dataframe with only the entries for which perpetrator sex was female.
+
+\tiny
+
+```{r get_data, echo=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+df["row"]<-1:nrow(df)
+df<-df[!is.na(df$Latitude),]
+df<-df[!is.na(df$Longitude),]
+df$Latitude<-as.numeric(df$Latitude)
+df$Longitude<-as.numeric(df$Longitude)
+df<-df[df$PERP_SEX=="M"|df$PERP_SEX=="F",]
+femme_fatales <- df[df$PERP_SEX=="F",]
+rows <- femme_fatales$row
+kable(head(femme_fatales))
+```
+
+\normalsize
+\section{Model:}
+
+I wanted to get a sense of what differences, if any, there were between the geographic distribution of FPS and shootings overall. In particular, I wanted to explore whether FPS cluster in meaningfully the same locations. I used two analyses to check.
+
+First, I compared the average distance between FPS and other shootings. Since only 2.67% of shootings in which the sex of the shooter was listed were perpetrated by women, their geographic distribution is much more diffuse. But if they are distributed similarly to the population of shootings overall, we could expect their average distance to shootings in the general population to be comparable. To incorporate a measure of locality or density, I computed average distances to the 10 and 100 geographically nearest neighbors of each shooting.
+
+```{r, echo=FALSE}
+econmap<-readPNG("54872d4beab8ead1389000d8.png")
+ggplot()+geom_point(data=df[!(df$row %in% rows),],aes(x=Longitude,y=Latitude),color="green",size=0.25)+geom_point(data=femme_fatales,aes(x=Longitude,y=Latitude),color="orange",size=0.25)+labs(caption = "A scatter plot of the coordinates of each shooting. Shootings where the shooter was a woman are marked in orange. I tried and failed to overlay onto a proper map, but there have been enough shootings over time that the shape of the five boroughs is clearly visible even without one.")+theme(plot.caption = element_textbox_simple())
+```
+
+I converted the latitude and longitude coordinates into kilometers with separate dataframes for all shootings and only shootings perpetrated by women:
+
+```{r}
+femme_fatales_coords<-data.frame(x=femme_fatales$Longitude*cos(pi*40/180)*111,y=femme_fatales$Latitude*111)
+all_shootings_coords<-data.frame(x=df$Longitude*cos(pi*40/180)*111,y=df$Latitude*111)
+
+```
+
+Next, I calculated the pairwise Euclidean distances using the dist() function from the proxy package, saving each to a matrix:
+
+```{r}
+f_f<-dist(femme_fatales_coords,femme_fatales_coords)
+f_all<-dist(femme_fatales_coords,all_shootings_coords)
+all_all<-dist(all_shootings_coords,all_shootings_coords)
+```
+
+I defined a function "k_smallest" that takes the smallest k distances from a distance matrix formatted as above and returns an average distance to the collection of the k nearest shootings:
+
+```{r, echo=TRUE, results='show'}
+k_smallest <- function(k,matrix){
+  row_average<-1:nrow(matrix)
+  for (i in 1:nrow(matrix)){
+    sorted_row<-sort(matrix[i,],decreasing=FALSE,na.last=TRUE)
+    row_average[i]<-mean(sorted_row[1:k])
+  }
+  row_average
+}
+
+k_smallest_f <- data.frame(ten_nearest=k_smallest(10,f_all),hundred_nearest=k_smallest(100,f_all))
+k_smallest_all <- data.frame(ten_nearest=k_smallest(10,all_all),hundred_nearest=k_smallest(100,all_all))
+```
+
+I then generated a histogram of average distances to 10- and 100-nearest shootings for the female-only and overall sets. I chose to use 182 breaks for the histogram because it was the largest number of breaks before the peak bifurcated into two maxima, and used which.max to determine the mode for both values of k:
+
+```{r, echo=TRUE, results='show'}
+which.max(hist(k_smallest_f$ten_nearest,breaks=182)$count)
+11*max(k_smallest_f$ten_nearest)/182
+which.max(hist(k_smallest_f$hundred_nearest,breaks=182)$count)
+11*max(k_smallest_f$hundred_nearest)/182
+max(k_smallest_all$hundred_nearest)
+which.max(hist(k_smallest_all$ten_nearest,breaks=182)$count)
+5*max(k_smallest_all$ten_nearest)/182
+which.max(hist(k_smallest_all$hundred_nearest,breaks=182)$count)
+5*max(k_smallest_all$hundred_nearest)/182
+```
+
+```{r,echo=FALSE}
+ggplot(k_smallest_f,aes(x=ten_nearest))+geom_histogram(bins=182)+labs(title="Shootings by Women: Distance to Ten Nearest", x = "km to Ten Nearest", y = "Number of Incidents")
+ggsave("f_ten.png")
+ggplot(k_smallest_f,aes(x=hundred_nearest))+geom_histogram(bins=182)+labs(title="Shootings by Women: Distance to Hundred Nearest",x = "km to Hundred Nearest", y = "Number of Incidents")
+ggsave("f_hundred.png")
+ggplot(k_smallest_all,aes(x=ten_nearest))+geom_histogram(bins=182)+labs(title = "Shootings by Men and Women: Distance to Ten Nearest", x = "km to Ten Nearest", y = "Number of Incidents")
+ggsave("all_ten.png")
+ggplot(k_smallest_all,aes(x=hundred_nearest))+geom_histogram(bins=182)+labs(title="Shootings by Men and Women: Distance to Hundred Nearest", x = "km to Hundred Nearest", y = "Number of Incidents")
+ggsave("all_hundred.png")
+```
+\section{Statistical significance:}
+
+In order to determine whether the K-nearest test supports the hypothesis that men and women shoot people in appreciably different places, I took advantage of large sample size to generate normally distributed means for each population. 
+
+For 100 nearest:
+
+```{r}
+
+mean_f<-mean(k_smallest_f$hundred_nearest)
+mean_all<-mean(k_smallest_all$hundred_nearest)
+mean_f-mean_all
+```
+And for 10 nearest:
+```{r}
+mean_f_10<-mean(k_smallest_f$ten_nearest)
+mean_all_10<-mean(k_smallest_all$ten_nearest)
+mean_f_10-mean_all_10
+```
+
+The difference in mean distance to 100-nearest neighbors is therefore approximately 70 cm, and the distance to 10-nearest neighbors is about 7 cm.  Those numbers \textit{looks} small, but are they small enough that we can say they are statistically equivalent to there being \textit{no} difference? Let's look at the variance:
+
+The standard deviation among the population of female perpetrated shootings was:
+
+```{r}
+sd(k_smallest_f$hundred_nearest)
+```
+
+for 100-nearest, and
+
+```{r}
+sd(k_smallest_f$ten_nearest)
+```
+...and the standard deviation among the population overall was:
+
+```{r}
+sd(k_smallest_all$hundred_nearest)
+```
+for 100-nearest, and
+```{r}
+sd(k_smallest_all$ten_nearest)
+```
+for 10-nearest.
+
+Remember, we have a lot of data to work with, and we are only interested in the difference between the means. Because the difference between the means should be normally distributed, we can calculate the p-value for the hypothesis that the mean distance is greater in the group of shootings perpetrated by women:
+
+```{r}
+pv<-1-pnorm(mean_f-mean_all,0,(var(k_smallest_f$hundred_nearest)/length(k_smallest_f$hundred_nearest)+var(k_smallest_all$hundred_nearest)/length(k_smallest_all$hundred_nearest))**0.5)
+pv
+```
+
+
+0.006 is a borderline-decent p-value that gets better when you adjust the hypothesis to one in which the distance is less than a meter. And so the data suggest that the mean K-nearests are at most \textit{slightly} different. The variance on the ten-nearest is relatively larger, and the difference in means is tiny, so we get a p-value that is not so good:
+
+```{r}
+pv2<-1-pnorm(mean_f_10-mean_all_10,0,(var(k_smallest_f$ten_nearest)/length(k_smallest_f$ten_nearest)+var(k_smallest_all$ten_nearest)/length(k_smallest_all$ten_nearest))**0.5)
+pv2
+```
+
+...but the p-value for a distance of 20 cm or less would have been 0.005:
+
+```{r}
+1-pnorm(0.0002,0,(var(k_smallest_f$ten_nearest)/length(k_smallest_f$ten_nearest)+var(k_smallest_all$ten_nearest)/length(k_smallest_all$ten_nearest))**0.5)
+```
+
+\section{Conclusion:}
+
+Shootings in which the shooter was female occurred at a lower rate overall. I expected there to be a correlation between rate of shootings perpetrated by women at a given location and that for shootings by shooters of all genders, and the small difference in average distance supported that conclusion. That said, the difference between the average distance of the two groups was statistically significant, with a p-value of 0.006 for the hypothesis that when women are involved in shootings, those shootings are less than 70 cm further away from the hundred closest shootings overall. This indicates that when women are shooters, on average the shootings they commit are almost in the same location as those committed by men.
+
+I expected that the proportion of shootings that were domestic violence related would be higher for shootings where the shooter was a woman and that this would skew such shootings away from commercial neighborhoods. This turns out not to be true. After removing entries without a location description, I compared histograms of the remaining entries by sex of shooter:
+
+```{r, echo=FALSE, fig.width=10, fig.height=10}
+all_by_location=df[df$LOCATION_DESC!="(null)"&df$LOCATION_DESC!=""&df$LOCATION_DESC!="NONE",]
+ff_by_location = femme_fatales[femme_fatales$LOCATION_DESC!="(null)"&femme_fatales$LOCATION_DESC!=""&femme_fatales$LOCATION_DESC!="NONE",]
+ff_count=count(ff_by_location,LOCATION_DESC)
+ff_count$n <- ff_count$n/sum(ff_count$n)
+all_count<-count(all_by_location,LOCATION_DESC)
+all_count$n <- all_count$n/sum(all_count$n)
+ggplot(all_count)+geom_col(aes(x=LOCATION_DESC,y=n)) + theme(axis.text.x = element_text(size = 10, angle = 90, hjust = 0.5),axis.text.y=element_text(size=10)) + labs(x = "Location", y = "Fraction Of All Incidents")+geom_label(aes(label=round(n,3),x=LOCATION_DESC,y=n),angle=45)
+ggsave("Male and Female Incidents Locations.png")
+ggplot(ff_count)+geom_col(aes(x=LOCATION_DESC,y=n)) + theme(axis.text.x = element_text(size = 10, angle = 90, hjust = 0.5),axis.text.y=element_text(size=10))+labs(x = "Location", y = "Fraction Of FP Incidents")+geom_label(aes(label=round(n,3),x=LOCATION_DESC,y=n),angle=45)
+ggsave("Female Perp Incidents Locations.png")
+```
+
+In both groups, the vast majority of incidents with locations labeled took place in a home or otherwise in a residential building - 86.8% of shootings by women and 75.6% overall. In both groups, the next most common location for a shooting was deli/groceries, known as bodegas in New York - 5% among women and 7% overall. While it certainly appears to be true that a large majority of woman-perpetrated shootings take place in a home, that is also true for shootings overall. My biased preconception that women who use guns are uniquely likely to be using them in self-defense within the context of domestic violence rather than to, say, rob liquor stores is demonstrably false, although further analysis is needed to understand the 10% discrepancy that does exist.
+
+\section{Bias in the Data:}
+
+In general, because the data focuses on the objective act of gun violence without attempting to establish motive or even whether or not a crime was committed is a good thing. More problematic from a perspective of this analysis was that only a fraction of incidents have sex of the shooter recorded. It is hard to speculate, but to the extent that the data contains implicit bias, it will be from the way that the authors chose to exclude or label certain populations. 
+
+Sex is recorded as male or female, which in a city with a large transgender population in a state that allows people to request their gender be labeled as "X" on identification documents, begs the question of how the Police Department defined the sex of shooters and victims.  Some brief research online indicates that in some government documents, a "U" for "unknown" is used for non-binary people. Given that less than 1% of Americans identify as non-binary, this is unlikely to significantly skew the data. 
+
+But "U," along with "null" and unlabeled is also used when sex is unrecorded or otherwise unknown, and in crime statistics is also used when the identity of the perpetrator remained unknown as when the crime remains unsolved. This is reflected in the large imbalance between "U" as perpetrator (1500 entries) and "U" as victim (12 entries), as well as the large number of entries where sex of perpetrator was left as blank or "null" - 10938. The later categories are entirely missing from victim sex, where every entry but the 12 already mentioned had sex labeled as "F" or "M". 
+
+While my approach was to ignore the ambiguous sex categories (which also included blank and "null"), they are large enough that they could skew the findings. Among those shootings where the sex of the perpetrator was unidentified, more than 70% took place at residential locations, consistent with my findings above. However, in the unidentified group, more than twice as many shootings took place in public as privately owned housing. They also do not record any incidents where the shooter was a minor in the age categories, and it is unclear whether that is because those shootings were in some way anonymized to protect a sealed record, or whether they were left out entirely.
+
+Packages Used:
+
+-   spatstat.geom
+-   ggplot2
+-   ggpubr
+-   png
+-   proxy
+-   dplyr
+-   knitr
+-   ggtext
